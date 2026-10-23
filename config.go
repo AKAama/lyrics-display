@@ -4,27 +4,83 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
+const autoSlotWidth = -1
+
 type config struct {
-	ShowEmoji bool   `json:"show_emoji"`
-	Emoji     string `json:"emoji"`
-	OffsetMS  int    `json:"offset_ms"`
-	SlotWidth int    `json:"slot_width"`
+	CheckUpdates bool   `json:"check_updates"`
+	ShowEmoji    bool   `json:"show_emoji"`
+	Emoji        string `json:"emoji"`
+	OffsetMS     int    `json:"offset_ms"`
+	SlotWidth    int    `json:"slot_width"`
 }
 
 func defaultConfig() config {
 	return config{
-		ShowEmoji: true,
-		Emoji:     defaultEmoji,
-		OffsetMS:  int(defaultOffset / time.Millisecond),
-		SlotWidth: defaultSlotWidth,
+		CheckUpdates: true,
+		ShowEmoji:    true,
+		Emoji:        defaultEmoji,
+		OffsetMS:     int(defaultOffset / time.Millisecond),
+		SlotWidth:    autoSlotWidth,
 	}
+}
+
+// The public setting accepts a number or "auto". Internally a sentinel keeps
+// the rest of the config comparable and preserves numeric config compatibility.
+type configJSON config
+
+func (c config) MarshalJSON() ([]byte, error) {
+	var width any = c.SlotWidth
+	if c.SlotWidth == autoSlotWidth {
+		width = "auto"
+	}
+	return json.Marshal(struct {
+		configJSON
+		SlotWidth any `json:"slot_width"`
+	}{configJSON(c), width})
+}
+
+func (c *config) UnmarshalJSON(data []byte) error {
+	decoded := configJSON(*c)
+	payload := struct {
+		*configJSON
+		SlotWidth json.RawMessage `json:"slot_width"`
+	}{configJSON: &decoded}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	if len(payload.SlotWidth) > 0 {
+		if string(payload.SlotWidth) == `"auto"` {
+			decoded.SlotWidth = autoSlotWidth
+		} else {
+			var width int
+			if string(payload.SlotWidth) == "null" || json.Unmarshal(payload.SlotWidth, &width) != nil {
+				return fmt.Errorf("slot_width must be an integer or \"auto\"")
+			}
+			// Non-positive legacy numeric values retain their previous default.
+			if width <= 0 {
+				width = defaultSlotWidth
+			}
+			decoded.SlotWidth = width
+		}
+	}
+	*c = config(decoded)
+	return nil
+}
+
+func (c config) slotWidthLabel() string {
+	if c.SlotWidth == autoSlotWidth {
+		return "auto"
+	}
+	return strconv.Itoa(c.SlotWidth)
 }
 
 type configStore struct {
@@ -107,6 +163,9 @@ func (c *config) normalize() {
 	if c.OffsetMS > 5000 {
 		c.OffsetMS = 5000
 	}
+	if c.SlotWidth == autoSlotWidth {
+		return
+	}
 	if c.SlotWidth <= 0 {
 		c.SlotWidth = defaultSlotWidth
 	}
@@ -131,6 +190,9 @@ func (c config) offsetDuration() time.Duration {
 
 func (c config) slotCells() int {
 	width := c.SlotWidth
+	if width == autoSlotWidth {
+		width = maxSlotWidth
+	}
 	if width <= 0 {
 		width = defaultSlotWidth
 	}

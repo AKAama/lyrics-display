@@ -104,13 +104,19 @@ Default offset is `350ms`.
 
 ## First Run And Permissions
 
-The first time you start the app, macOS may ask for permission to control `Music`.
+Either launch order works: start lyrics-display before or after Music. It connects automatically when Music becomes available.
 
-If lyrics do not appear, check:
+The first launch shows a setup guide with actions to open Music or Automation settings. Play a song, then allow the request to control Music so the app can read the track, playback position, and lyrics.
 
-`System Settings -> Privacy & Security -> Automation`
+If permission was denied, open `System Settings → Privacy & Security → Automation` and enable Music under lyrics-display (or your terminal when launched from a shell). If the entry is missing, open Music first to trigger the request. Access recovers automatically after approval. Setup help and settings shortcuts remain available in the menu.
 
-and allow your terminal or the installed binary to control `Music`.
+## Update Reminders
+
+The app checks this project's stable GitHub releases in the background, at most once every 24 hours after a successful check. A new release appears in the menu and prompts once per version, including across restarts. Use the check-for-updates menu item for a manual check and a link to release notes and downloads. Updates are not installed automatically.
+
+Network failures do not affect lyrics; failed automatic checks retry at most once per hour. Disable automatic checks with `lyrics-display config set check-updates off`; manual checks remain available.
+
+Onboarding and reminder history live in `app-state.json` beside the config file. Unversioned development builds (`dev`) skip automatic checks; a manual check shows the latest stable release without claiming the build is current or outdated. Package releases with an explicit version, for example `VERSION=0.2.2 make app`.
 
 ## Config File
 
@@ -133,7 +139,8 @@ Current supported keys:
 - `show_emoji`
 - `emoji`
 - `offset_ms`
-- `slot_width`
+- `slot_width` (defaults to `"auto"`; also accepts a number)
+- `check_updates` (defaults to `true`)
 
 Create the default config file:
 
@@ -154,7 +161,7 @@ Default config example:
   "show_emoji": true,
   "emoji": "♪",
   "offset_ms": 350, // positive delays lyrics, negative advances them
-  "slot_width": 18 // menu bar lyric slot width in CJK characters, 8-40
+  "slot_width": "auto" // fit the widest line per song; use 8-40 for a fixed, centered frame
 }
 ```
 
@@ -163,8 +170,16 @@ Recommended flow:
 ```bash
 1. Click `打开配置文件` from the menu bar menu
 2. Edit the config file directly
-3. Save it and restart the app or restart the background service
+3. Save it; settings reload within about 250 ms without restarting, including while paused.
 ```
+
+`slot_width` supports two modes:
+
+- `"auto"`: fit the widest lyric line in the song using the actual font, left-aligned. The frame stays fixed across lines and scrolling, recalculating for a new song or source. The existing 40-CJK-width cap still applies; longer text scrolls.
+- A number, such as `18`: reserve that many CJK character widths and center the text, leaving space on both sides of short lines. Width stays fixed even across songs. Numbers remain clamped to 8–40.
+
+New configs default to `"auto"`. Existing numeric configs use fixed, centered mode. Switch with `lyrics-display config set slot-width auto` or `lyrics-display config set slot-width 18`.
+
 
 If the current lyric match is wrong, use the menu bar action `换下一个歌词源` to cycle through the next NetEase search candidates. If the current source is Music built-in lyrics, the menu shows `改用在线歌词`.
 
@@ -228,7 +243,7 @@ make dmg
 
 - If nothing appears in the menu bar, confirm the app is running and `Music` is open.
 - If only song title and artist appear, the current track may not have matched synced lyrics.
-- If the lyric feels early or late, adjust `offset_ms` in the config file and restart the app.
+- If the lyric feels early or late, adjust `offset_ms` in the config file and save it.
 - After installing the `.app`, closing the terminal does not quit the menu bar app. Use Quit from the menu.
 - If you launch `lyrics-display` directly from a terminal, closing that terminal will also stop the app; install the app or use `brew services start akaama/lyrics-display/lyrics-display` for background use.
 - If you started the app through `brew services`, the menu shows `停止后台服务` and unloading the LaunchAgent stops it for good. To start it again, run `brew services start akaama/lyrics-display/lyrics-display`.

@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.2.2
+
+Song-stable lyric sizing, first-run setup, and release reminders.
+
+### Added
+
+- `slot_width: "auto"` (default for new configs): size to the widest lyric line in the song, capped at 40 CJK character widths, and keep the frame fixed during line changes and scrolling
+- First-run setup guide with shortcuts to open Music and Automation settings; setup help remains available in the menu
+- Automatic checks for stable GitHub releases, one reminder per version, and a manual check-for-updates action
+- `check_updates` configuration and CLI option to disable automatic update checks
+
+### Changed
+
+- Numeric `slot_width` values reserve a fixed width (8–40 CJK character widths) with centered text; existing numeric configs retain their value
+- Reload configuration within approximately 250 ms, including while paused or fetching lyrics
+- Measure lyric frames with the actual menu bar font and preserve composed characters while scrolling
+
+### Fixed
+
+- Avoid oversized empty slots in auto mode and frame resizing between lyric lines
+- Detect denied Music Automation permission explicitly and provide a settings shortcut
+- Keep onboarding and update reminder state separate from the user's configuration
+
+### Notes
+
+- Either app launch order works: lyrics-display connects when Music becomes available
+- Updates link to release notes and downloads; installation remains manual
+- Existing users who want automatic sizing should set `slot_width` to `"auto"`
+
 ## v0.2.1
 
 Bug-fix release for AppleScript playback parsing, lyric source switching, and menu bar sizing.

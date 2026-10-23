@@ -76,10 +76,12 @@ Usage:
   lyrics-display config show                            Print current config JSON
   lyrics-display config path                            Print config file path
   lyrics-display config init                            Create the default config file
+  lyrics-display config set check-updates on|off        Enable or disable automatic update checks
   lyrics-display config set emoji on|off                Enable or disable the menu bar emoji
   lyrics-display config set emoji-char "♪"             Set the emoji or prefix symbol
   lyrics-display config set offset-ms 450               Set lyric sync offset in milliseconds
-  lyrics-display config set slot-width 18               Set menu bar slot width in CJK characters (8-40)
+  lyrics-display config set slot-width auto             Fit the widest lyric line and keep the song width fixed (default)
+  lyrics-display config set slot-width 18               Fixed width in CJK characters (8-40), centered lyrics
   lyrics-display offset +100                            Delay lyric matching by 100ms
   lyrics-display offset -100                            Advance lyric matching by 100ms
   lyrics-display offset set 350                         Set lyric offset directly
@@ -103,7 +105,7 @@ func handleStatus(stdout io.Writer, store *configStore, cfg config) bool {
 	fmt.Fprintf(stdout, "config: %s\n", store.pathString())
 	fmt.Fprintf(stdout, "emoji: %t (%s)\n", cfg.ShowEmoji, cfg.Emoji)
 	fmt.Fprintf(stdout, "offset_ms: %d\n", cfg.OffsetMS)
-	fmt.Fprintf(stdout, "slot_width: %d\n", cfg.SlotWidth)
+	fmt.Fprintf(stdout, "slot_width: %s\n", cfg.slotWidthLabel())
 	fmt.Fprintf(stdout, "music_running: %t\n", musicAppRunning(context.Background()))
 	fmt.Fprintln(stdout, "note: menu bar text color and font are controlled by macOS and are not configurable in this build.")
 	return true
@@ -134,10 +136,17 @@ func handleConfigCommand(stdout io.Writer, store *configStore, cfg config, args 
 		fmt.Fprintf(stdout, "initialized config at %s\n", store.pathString())
 	case "set":
 		if len(args) < 3 {
-			fmt.Fprintln(stdout, "usage: lyrics-display config set <emoji|emoji-char|offset-ms|slot-width> <value>")
+			fmt.Fprintln(stdout, "usage: lyrics-display config set <emoji|emoji-char|offset-ms|slot-width|check-updates> <value>")
 			return true
 		}
 		switch args[1] {
+		case "check-updates":
+			value, ok := parseOnOff(args[2])
+			if !ok {
+				fmt.Fprintln(stdout, "check-updates expects on or off")
+				return true
+			}
+			cfg.CheckUpdates = value
 		case "emoji":
 			value, ok := parseOnOff(args[2])
 			if !ok {
@@ -155,14 +164,21 @@ func handleConfigCommand(stdout io.Writer, store *configStore, cfg config, args 
 			}
 			cfg.OffsetMS = value
 		case "slot-width":
+			if args[2] == "auto" {
+				cfg.SlotWidth = autoSlotWidth
+				break
+			}
 			value, err := strconv.Atoi(args[2])
 			if err != nil {
-				fmt.Fprintln(stdout, "slot-width expects an integer")
+				fmt.Fprintln(stdout, `slot-width expects an integer or "auto"`)
 				return true
+			}
+			if value <= 0 {
+				value = defaultSlotWidth
 			}
 			cfg.SlotWidth = value
 		default:
-			fmt.Fprintln(stdout, "supported keys: emoji, emoji-char, offset-ms, slot-width")
+			fmt.Fprintln(stdout, "supported keys: emoji, emoji-char, offset-ms, slot-width, check-updates")
 			return true
 		}
 

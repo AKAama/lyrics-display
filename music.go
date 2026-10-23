@@ -58,7 +58,11 @@ end tell
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return nowPlaying{}, fmt.Errorf("osascript failed: %s", strings.TrimSpace(string(exitErr.Stderr)))
+			msg := strings.TrimSpace(string(exitErr.Stderr))
+			if isAutomationDenied(msg) {
+				return nowPlaying{}, errAutomationDenied
+			}
+			return nowPlaying{}, fmt.Errorf("osascript failed: %s", msg)
 		}
 		return nowPlaying{}, err
 	}

@@ -16,6 +16,7 @@ const (
 )
 
 type marqueeState struct {
+	frames       []string
 	text         string
 	offset       int
 	dir          int
@@ -47,14 +48,30 @@ func (m *marqueeState) setText(text string, now time.Time) {
 	m.holdUntil = now.Add(marqueeHoldDuration)
 }
 
+func (m *marqueeState) setSlotCells(cells int, now time.Time) {
+	cells = normalizeSlotCells(cells)
+	if m.cells() == cells {
+		return
+	}
+	m.slotCells = cells
+	m.offset = 0
+	m.dir = 1
+	m.holdUntil = now.Add(marqueeHoldDuration)
+}
+
 func (m *marqueeState) view() string {
+	if len(m.frames) > 0 {
+		return m.frames[min(max(m.offset, 0), len(m.frames)-1)]
+	}
 	return fitMenuBar(m.text, m.offset, m.cells())
 }
 
 func (m *marqueeState) advance(now time.Time, playing bool) bool {
-	width := displayWidth(m.text)
-	slot := m.cells()
-	if width <= slot {
+	maxOffset := displayWidth(m.text) - m.cells()
+	if len(m.frames) > 0 {
+		maxOffset = len(m.frames) - 1
+	}
+	if maxOffset <= 0 {
 		if m.offset == 0 {
 			return false
 		}
@@ -77,7 +94,6 @@ func (m *marqueeState) advance(now time.Time, playing bool) bool {
 		return false
 	}
 
-	maxOffset := width - slot
 	m.offset += m.dir
 	if m.offset >= maxOffset {
 		m.offset = maxOffset
@@ -111,7 +127,7 @@ func fitMenuBar(text string, offset, slotCells int) string {
 	slotCells = normalizeSlotCells(slotCells)
 	width := displayWidth(text)
 	if width <= slotCells {
-		return centerInSlot(text, slotCells)
+		return text
 	}
 
 	maxOffset := width - slotCells
@@ -122,17 +138,6 @@ func fitMenuBar(text string, offset, slotCells int) string {
 		offset = maxOffset
 	}
 	return sliceByCells(text, offset, slotCells)
-}
-
-func centerInSlot(text string, slotCells int) string {
-	slotCells = normalizeSlotCells(slotCells)
-	width := displayWidth(text)
-	if width >= slotCells {
-		return sliceByCells(text, 0, slotCells)
-	}
-	left := (slotCells - width) / 2
-	right := slotCells - width - left
-	return padCells(left) + text + padCells(right)
 }
 
 func padCells(n int) string {
@@ -173,9 +178,6 @@ func sliceByCells(text string, start, max int) string {
 		}
 		b.WriteRune(r)
 		taken += w
-	}
-	if taken < max {
-		b.WriteString(padCells(max - taken))
 	}
 	return b.String()
 }

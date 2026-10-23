@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -15,27 +19,42 @@ import (
 )
 
 type app struct {
-	client         *neteaseClient
-	lrclib         *lrclibClient
-	cache          *lyricCache
-	logger         *log.Logger
-	configStore    *configStore
-	config         config
-	serviceManaged bool
-	stateMu        sync.Mutex
-	currentTrack   nowPlaying
-	activeLyrics   lyricDocument
-	cancel         context.CancelFunc
-	quitOnce       sync.Once
-	statusItem     *systray.MenuItem
-	trackItem      *systray.MenuItem
-	sourceItem     *systray.MenuItem
-	nextSourceItem *systray.MenuItem
-	reloadItem     *systray.MenuItem
-	pathItem       *systray.MenuItem
-	lastTitle      string
-	lastTrackKey   string
-	marquee        marqueeState
+	client            *neteaseClient
+	lrclib            *lrclibClient
+	cache             *lyricCache
+	logger            *log.Logger
+	configStore       *configStore
+	config            config
+	serviceManaged    bool
+	experience        *experienceStore
+	dialogMu          sync.Mutex
+	updateMu          sync.Mutex
+	lastUpdateAttempt time.Time
+	guideItem         *systray.MenuItem
+	musicItem         *systray.MenuItem
+	permissionsItem   *systray.MenuItem
+	updateItem        *systray.MenuItem
+	stateMu           sync.Mutex
+	currentTrack      nowPlaying
+	activeLyrics      lyricDocument
+	cancel            context.CancelFunc
+	quitOnce          sync.Once
+	statusItem        *systray.MenuItem
+	trackItem         *systray.MenuItem
+	sourceItem        *systray.MenuItem
+	nextSourceItem    *systray.MenuItem
+	reloadItem        *systray.MenuItem
+	pathItem          *systray.MenuItem
+	titleRenderer     func(title string, width float64, centered bool)
+	layoutBuilder     func([]string, string, string, int) menuBarLayout
+	layout            menuBarLayout
+	layoutLines       []string
+	layoutFallback    string
+	lastWidth         float64
+	lastCentered      bool
+	lastTitle         string
+	lastTrackKey      string
+	marquee           marqueeState
 }
 
 var (
@@ -61,6 +80,7 @@ func onReady() {
 		cache:          newLyricCache(),
 		logger:         newAppLogger(),
 		configStore:    currentConfigStore,
+		experience:     &experienceStore{path: filepath.Join(filepath.Dir(currentConfigStore.pathString()), "app-state.json")},
 		config:         currentConfig,
 		serviceManaged: currentServiceManaged,
 		cancel:         cancel,
@@ -75,6 +95,10 @@ func onReady() {
 	app.sourceItem = systray.AddMenuItem("歌词源：-", "Lyric provider")
 	app.nextSourceItem = systray.AddMenuItem("换下一个歌词源", "Switch to the next lyric candidate")
 	app.reloadItem = systray.AddMenuItem("重新获取歌词", "Reload lyrics for the current track")
+	app.musicItem = systray.AddMenuItem("打开音乐", "Open Apple Music")
+	app.guideItem = systray.AddMenuItem("使用与权限引导…", "Show setup guide")
+	app.permissionsItem = systray.AddMenuItem("打开自动化权限设置…", "Allow access to Music in System Settings")
+	app.updateItem = systray.AddMenuItem("检查更新…", "Check for a new release")
 	app.pathItem = systray.AddMenuItem("打开配置文件", "Open config file in Finder")
 	systray.AddSeparator()
 	quitTitle := "退出"
@@ -92,8 +116,7 @@ func onReady() {
 		}
 	}()
 
-	go app.handleMenuActions(ctx)
-	go app.run(ctx)
+	go app.startExperience(ctx)
 }
 
 func onExit() {}
@@ -118,6 +141,8 @@ func (a *app) run(ctx context.Context) {
 	scroll := time.NewTicker(marqueeTickInterval)
 	defer scroll.Stop()
 
+	lastPlayerError := ""
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -127,11 +152,20 @@ func (a *app) run(ctx context.Context) {
 		case <-ticker.C:
 			nowPlaying, err := readNowPlaying(ctx)
 			if err != nil {
-				a.logger.Printf("read player state: %v", err)
-				a.renderError("未获取到 Apple Music 状态")
+				if err.Error() != lastPlayerError {
+					a.logger.Printf("read player state: %v", err)
+					lastPlayerError = err.Error()
+				}
+				if errors.Is(err, errAutomationDenied) {
+					a.renderIdle("需要音乐自动化权限")
+					a.statusItem.SetTitle("状态：请从菜单打开自动化权限设置")
+				} else {
+					a.renderError("未获取到 Apple Music 状态")
+				}
 				continue
 			}
 
+			lastPlayerError = ""
 			switch nowPlaying.State {
 			case stateStopped:
 				a.stateMu.Lock()
@@ -212,12 +246,12 @@ func (a *app) loadLyrics(ctx context.Context, nowPlaying nowPlaying) lyricDocume
 }
 
 func (a *app) renderLyric(np nowPlaying, doc lyricDocument) {
-	line := currentLyric(doc.Lines, np.Position+a.config.offsetDuration())
+	line := currentLyric(doc.Lines, np.Position+a.currentConfig().offsetDuration())
 	if line == "" {
 		line = fallbackLine(np.Track, np.Artist)
 	}
 
-	a.setTitle(line)
+	a.setPlaybackTitle(np, doc, line)
 	a.statusItem.SetTitle("状态：播放中")
 	a.trackItem.SetTitle("歌曲：" + fallbackLine(np.Track, np.Artist))
 
@@ -227,12 +261,12 @@ func (a *app) renderLyric(np nowPlaying, doc lyricDocument) {
 }
 
 func (a *app) renderPaused(np nowPlaying, doc lyricDocument) {
-	line := currentLyric(doc.Lines, np.Position+a.config.offsetDuration())
+	line := currentLyric(doc.Lines, np.Position+a.currentConfig().offsetDuration())
 	if line == "" {
 		line = fallbackLine(np.Track, np.Artist)
 	}
 
-	a.setTitle(line)
+	a.setPlaybackTitle(np, doc, line)
 	a.statusItem.SetTitle("状态：暂停")
 	a.trackItem.SetTitle("歌曲：" + fallbackLine(np.Track, np.Artist))
 	a.sourceItem.SetTitle(a.sourceTitle(doc))
@@ -255,43 +289,125 @@ func (a *app) renderError(message string) {
 }
 
 func (a *app) setTitle(line string) {
+	line = strings.TrimSpace(line)
+	a.setTitleWithLayout(line, []string{line}, line)
+}
+
+func (a *app) setPlaybackTitle(np nowPlaying, doc lyricDocument, line string) {
+	lines := make([]string, 0, len(doc.Lines))
+	for _, lyric := range doc.Lines {
+		if text := strings.TrimSpace(lyric.Text); text != "" {
+			lines = append(lines, text)
+		}
+	}
+	fallback := strings.TrimSpace(fallbackLine(np.Track, np.Artist))
+	if len(lines) == 0 {
+		lines = append(lines, fallback)
+	}
+	a.setTitleWithLayout(strings.TrimSpace(line), lines, fallback)
+}
+
+func (a *app) setTitleWithLayout(line string, lines []string, fallback string) {
 	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
 	a.marquee.setText(line, time.Now())
-	title := a.config.titlePrefix() + a.marquee.view()
-	unchanged := title == a.lastTitle
-	if !unchanged {
-		a.lastTitle = title
+	if !slices.Equal(a.layoutLines, lines) || a.layoutFallback != fallback {
+		a.layoutLines = slices.Clone(lines)
+		a.layoutFallback = fallback
+		a.rebuildLayoutLocked()
 	}
-	a.stateMu.Unlock()
-	if unchanged {
-		return
+	a.marquee.frames = a.layout.Frames[a.marquee.text]
+	a.publishTitleLocked(false)
+}
+
+func (a *app) rebuildLayoutLocked() {
+	build := a.layoutBuilder
+	if build == nil {
+		build = buildMenuBarLayout
 	}
-	systray.SetTitle(title)
-	a.lockMenuBarWidth()
+	a.layout = build(a.layoutLines, a.layoutFallback, a.config.titlePrefix(), a.config.SlotWidth)
+	a.marquee.frames = a.layout.Frames[a.marquee.text]
+	a.marquee.offset = 0
+	a.marquee.dir = 1
+	a.marquee.holdUntil = time.Now().Add(marqueeHoldDuration)
 }
 
 func (a *app) tickMarquee() {
 	a.stateMu.Lock()
-	playing := a.currentTrack.State == statePlaying
-	moved := a.marquee.advance(time.Now(), playing)
-	title := a.config.titlePrefix() + a.marquee.view()
-	unchanged := !moved && title == a.lastTitle
-	if !unchanged {
-		a.lastTitle = title
-	}
-	cfg := a.config
-	a.stateMu.Unlock()
-	if unchanged {
-		return
-	}
-	systray.SetTitle(title)
-	lockStatusItemToSlot(cfg.titlePrefix(), cfg.slotCells())
+	defer a.stateMu.Unlock()
+	a.marquee.advance(time.Now(), a.currentTrack.State == statePlaying)
+	a.publishTitleLocked(false)
 }
 
-func (a *app) lockMenuBarWidth() {
-	cfg := a.config
+// Keep the title and native width in one ordered update, including while paused.
+// Callers hold stateMu so playback, scrolling and configuration cannot race.
+func (a *app) publishTitleLocked(force bool) {
+	title := a.config.titlePrefix() + a.marquee.view()
+	if !force && title == a.lastTitle && a.layout.Width == a.lastWidth && a.layout.Centered == a.lastCentered {
+		return
+	}
+	render := a.titleRenderer
+	if render == nil {
+		render = setMenuBarTitle
+	}
+	render(title, a.layout.Width, a.layout.Centered)
+	a.lastTitle = title
+	a.lastWidth = a.layout.Width
+	a.lastCentered = a.layout.Centered
+}
+
+func (a *app) currentConfig() config {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	return a.config
+}
+
+func (a *app) applyConfig(cfg config) {
 	cfg.normalize()
-	lockStatusItemToSlot(cfg.titlePrefix(), cfg.slotCells())
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	if cfg == a.config {
+		return
+	}
+	resize := cfg.SlotWidth != a.config.SlotWidth || cfg.titlePrefix() != a.config.titlePrefix()
+	a.config = cfg
+	a.marquee.setSlotCells(cfg.slotCells(), time.Now())
+	if resize {
+		a.rebuildLayoutLocked()
+	}
+	// Re-evaluate the current line immediately, including when playback is paused.
+	a.publishTitleLocked(true)
+}
+
+func (a *app) reloadConfig() error {
+	cfg, err := a.configStore.load()
+	if err != nil {
+		return err // Preserve the last valid settings during an incomplete edit.
+	}
+	a.applyConfig(cfg)
+	return nil
+}
+
+func (a *app) watchConfig(ctx context.Context) {
+	// Independent of lyric fetching, which can block on network requests.
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	lastError := ""
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := a.reloadConfig(); err != nil {
+				if err.Error() != lastError {
+					a.logger.Printf("reload config: %v", err)
+					lastError = err.Error()
+				}
+			} else {
+				lastError = ""
+			}
+		}
+	}
 }
 
 func (a *app) handleMenuActions(ctx context.Context) {
@@ -309,13 +425,6 @@ func (a *app) handleMenuActions(ctx context.Context) {
 				a.statusItem.SetTitle("状态：打开配置文件失败")
 			}
 		}
-	}
-}
-
-func (a *app) persistConfig() {
-	a.config.normalize()
-	if err := a.configStore.save(a.config); err != nil {
-		a.logger.Printf("save config: %v", err)
 	}
 }
 
@@ -467,7 +576,6 @@ func (a *app) switchToNextSource(ctx context.Context) {
 
 	a.cache.put(trackKey(currentTrack.Track, currentTrack.Artist), nextDoc)
 	a.storePlaybackState(currentTrack, nextDoc)
-	a.lastTitle = ""
 	a.renderLyric(currentTrack, nextDoc)
 	a.logger.Printf("switch source succeeded: branch=%s from=%s to=%s", branch, lyricDocumentSummary(currentLyrics), lyricDocumentSummary(nextDoc))
 }
@@ -494,7 +602,6 @@ func (a *app) reloadLyrics(ctx context.Context) {
 	doc := a.loadLyrics(ctx, currentTrack)
 	a.lastTrackKey = key
 	a.storePlaybackState(currentTrack, doc)
-	a.lastTitle = ""
 	a.renderLyric(currentTrack, doc)
 	a.logger.Printf("reload lyrics completed: track=%q result=%s", key, lyricDocumentSummary(doc))
 }
@@ -549,7 +656,7 @@ func restoreBuiltin(current lyricDocument) lyricDocument {
 func (a *app) openConfigInFinder() error {
 	if _, err := os.Stat(a.configStore.pathString()); err != nil {
 		if os.IsNotExist(err) {
-			if err := a.configStore.save(a.config); err != nil {
+			if err := a.configStore.save(a.currentConfig()); err != nil {
 				return err
 			}
 		} else {

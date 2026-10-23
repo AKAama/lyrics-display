@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-func TestFitMenuBarAlwaysFillsSlot(t *testing.T) {
+func TestFitMenuBarDoesNotExceedSlot(t *testing.T) {
 	cases := []string{
 		"",
 		"嗨",
@@ -19,23 +19,17 @@ func TestFitMenuBarAlwaysFillsSlot(t *testing.T) {
 	}
 	for _, text := range cases {
 		got := fitMenuBar(text, 0, defaultMenuBarSlotCells)
-		if displayWidth(got) != defaultMenuBarSlotCells {
+		if displayWidth(got) > defaultMenuBarSlotCells {
 			t.Fatalf("width of %q is %d, want %d (view=%q)", text, displayWidth(got), defaultMenuBarSlotCells, got)
 		}
 	}
 }
 
-func TestCenterInSlotPadsBothSides(t *testing.T) {
-	got := centerInSlot("嗨", defaultMenuBarSlotCells)
-	if displayWidth(got) != defaultMenuBarSlotCells {
-		t.Fatalf("width = %d", displayWidth(got))
-	}
-	if !strings.Contains(got, "嗨") {
-		t.Fatalf("missing text: %q", got)
-	}
-	prefix, _, _ := strings.Cut(got, "嗨")
-	if displayWidth(prefix) != (defaultMenuBarSlotCells-2)/2 {
-		t.Fatalf("left pad cells = %d, view=%q", displayWidth(prefix), got)
+func TestFitMenuBarDoesNotPadShortLyrics(t *testing.T) {
+	for _, text := range []string{"", "嗨", "你好", "ABC", "你好 world"} {
+		if got := fitMenuBar(text, 0, defaultMenuBarSlotCells); got != text {
+			t.Fatalf("short lyric %q was changed to %q", text, got)
+		}
 	}
 }
 
@@ -58,7 +52,7 @@ func TestMarqueeDoesNotMoveShortText(t *testing.T) {
 	if m.advance(now.Add(3*time.Second), true) {
 		t.Fatal("short text should not scroll")
 	}
-	if displayWidth(m.view()) != defaultMenuBarSlotCells {
+	if m.view() != "短句" {
 		t.Fatalf("view width = %d", displayWidth(m.view()))
 	}
 }
@@ -136,8 +130,8 @@ func TestDisplayWidthCountsCJKAsTwo(t *testing.T) {
 }
 
 func TestFitMenuBarHonorsCustomSlotWidth(t *testing.T) {
-	narrow := fitMenuBar("你好世界", 0, 16)
-	wide := fitMenuBar("你好世界", 0, 40)
+	narrow := fitMenuBar(strings.Repeat("字", 30), 0, 16)
+	wide := fitMenuBar(strings.Repeat("字", 30), 0, 40)
 	if displayWidth(narrow) != 16 {
 		t.Fatalf("narrow width = %d", displayWidth(narrow))
 	}
@@ -164,5 +158,43 @@ func TestNormalizeSlotWidth(t *testing.T) {
 	}
 	if cfg.slotCells() != maxSlotWidth*2 {
 		t.Fatalf("cells = %d", cfg.slotCells())
+	}
+}
+
+func TestMarqueeResizeResetsScroll(t *testing.T) {
+	now := time.Now()
+	m := marqueeState{text: strings.Repeat("字", 30), slotCells: 16, offset: 20, dir: -1}
+	m.setSlotCells(80, now)
+	if m.offset != 0 || m.dir != 1 || m.view() != m.text {
+		t.Fatalf("widening left a stale scroll: %+v", m)
+	}
+	m.setSlotCells(16, now)
+	if m.advance(now.Add(100*time.Millisecond), true) {
+		t.Fatal("resizing must restart the initial hold")
+	}
+	if !m.advance(now.Add(2*time.Second), true) {
+		t.Fatal("narrowing should resume scrolling after the hold")
+	}
+}
+
+func TestMarqueeUsesMeasuredFramesAndKeepsFinalCharacters(t *testing.T) {
+	m := marqueeState{text: "WWWiii", frames: []string{"WW", "WWi", "Wiii"}, dir: 1, slotCells: 80}
+	if m.view() != "WW" {
+		t.Fatal(m.view())
+	}
+	now := time.Now()
+	if !m.advance(now, true) || m.view() != "WWi" {
+		t.Fatal("pixel overflow must scroll even below the cell limit")
+	}
+	if !m.advance(now, true) || m.view() != "Wiii" || m.dir != -1 {
+		t.Fatal("last characters were not reachable")
+	}
+	if m.advance(now.Add(time.Millisecond), true) {
+		t.Fatal("end should hold")
+	}
+	m.reduceMotion = true
+	m.advance(now, true)
+	if m.view() != "WW" {
+		t.Fatal("reduce motion should reset to first frame")
 	}
 }
