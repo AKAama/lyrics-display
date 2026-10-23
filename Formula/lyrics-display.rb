@@ -1,8 +1,8 @@
 class LyricsDisplay < Formula
   desc "Show real-time Apple Music lyrics in the macOS menu bar"
   homepage "https://github.com/AKAama/lyrics-display"
-  url "https://github.com/AKAama/lyrics-display/archive/refs/tags/v0.2.0.tar.gz"
-  sha256 "5556bb3cb4125484a0df477fa04b81887f1b937bf203df797491fd3c468647eb"
+  url "https://github.com/AKAama/lyrics-display/archive/refs/tags/v0.2.2.tar.gz"
+  sha256 "6393eb313c6e51fb32b6fa73411b3bc97deb908a03e0607f187ce551645723c2"
   license "MIT"
 
   depends_on "go" => :build
