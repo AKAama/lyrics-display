@@ -84,7 +84,7 @@ build_pretty_dmg() {
     [[ -d "$v" ]] && hdiutil detach "$v" -force >/dev/null 2>&1
   done
 
-  APP_PATH="$APP" python3 -m dmgbuild \
+  APP_PATH="$APP" DMG_SETTINGS_DIR="$ROOT/packaging" python3 -m dmgbuild \
     -s "$ROOT/packaging/dmg-settings.py" \
     "$APP_NAME" "$out"
 }
