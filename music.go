@@ -157,11 +157,22 @@ end tell
 	return text, nil
 }
 
+// isAutomationDenied reports whether an osascript failure means macOS blocked the
+// Apple Event. The message is localized, so match both the English and the
+// Simplified Chinese wording, plus the two codes macOS uses for it: -1743
+// (errAEEventWouldRequireUserConsent) and -10004 (errAEEventNotPermitted).
+// Only the code is reliable, so keep the wording match narrow — a false positive
+// would send users to the permission pane for an unrelated failure.
 func isAutomationDenied(msg string) bool {
 	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "not allowed") ||
+	if strings.Contains(lower, "not allowed") ||
 		strings.Contains(lower, "not authorised") ||
 		strings.Contains(lower, "not authorized") ||
-		strings.Contains(msg, "1743") ||
-		strings.Contains(msg, "-1743")
+		strings.Contains(lower, "privilege violation") ||
+		strings.Contains(msg, "未获授权") ||
+		strings.Contains(msg, "未授权") ||
+		strings.Contains(msg, "权限违例") {
+		return true
+	}
+	return strings.Contains(msg, "-1743") || strings.Contains(msg, "-10004")
 }
