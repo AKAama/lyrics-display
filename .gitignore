@@ -2,3 +2,7 @@ lyrics-display
 dist/
 .DS_Store
 .idea/
+
+# Local notarization credentials (points at the App Store Connect private key).
+packaging/notary.env
+

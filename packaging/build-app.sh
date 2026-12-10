@@ -29,11 +29,65 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
     | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)"
 fi
 NOTARY_PROFILE="${NOTARY_PROFILE:-lyrics-display}"
+# Fall back to explicit App Store Connect API credentials when no keychain
+# profile is available (a locked keychain or a non-interactive shell cannot read
+# it). Set these in the environment or in packaging/notary.env, which is
+# gitignored because it holds the path to the private key.
+NOTARY_KEY="${NOTARY_KEY:-}"
+NOTARY_KEY_ID="${NOTARY_KEY_ID:-}"
+NOTARY_ISSUER="${NOTARY_ISSUER:-}"
+if [[ -f "$ROOT/packaging/notary.env" ]]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/packaging/notary.env"
+fi
 
 if [[ "$NOTARIZE" -eq 1 && -z "$SIGN_IDENTITY" ]]; then
   echo "未找到 Developer ID Application 签名身份，无法公证" >&2
   exit 1
 fi
+
+# notarytool_args echoes the credentials to use: the keychain profile when it is
+# readable, otherwise the API key arguments.
+notarytool_args() {
+  if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null 2>&1; then
+    echo "--keychain-profile $NOTARY_PROFILE"
+    return
+  fi
+  if [[ -n "$NOTARY_KEY" && -n "$NOTARY_KEY_ID" && -n "$NOTARY_ISSUER" && -f "$NOTARY_KEY" ]]; then
+    echo "--key $NOTARY_KEY --key-id $NOTARY_KEY_ID --issuer $NOTARY_ISSUER"
+    return
+  fi
+  return 1
+}
+
+if [[ "$NOTARIZE" -eq 1 ]]; then
+  if ! NOTARY_ARGS="$(notarytool_args)"; then
+    echo "无法读取公证凭据：既没有钥匙串 profile \"$NOTARY_PROFILE\"，" >&2
+    echo "也没有设置 NOTARY_KEY / NOTARY_KEY_ID / NOTARY_ISSUER" >&2
+    exit 1
+  fi
+  echo "    公证凭据: $NOTARY_ARGS"
+fi
+
+# dmgbuild writes the Finder window layout (.DS_Store) and background image
+# straight into the image, so no AppleScript/Finder automation permission is
+# needed. Requires `pip install --user dmgbuild`.
+build_pretty_dmg() {
+  local out="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -c "import dmgbuild" >/dev/null 2>&1 || return 1
+
+  # dmgbuild mounts the new image to write it. If a volume with the same name
+  # is already mounted, macOS mounts this one as "lyrics-display 1" and the
+  # background alias is baked with that name, so the artwork never shows up.
+  for v in "/Volumes/${APP_NAME}"*; do
+    [[ -d "$v" ]] && hdiutil detach "$v" -force >/dev/null 2>&1
+  done
+
+  APP_PATH="$APP" python3 -m dmgbuild \
+    -s "$ROOT/packaging/dmg-settings.py" \
+    "$APP_NAME" "$out"
+}
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -101,7 +155,7 @@ if [[ "$NOTARIZE" -eq 1 ]]; then
   ditto -c -k --keepParent "$APP" "$ZIP"
 
   echo "==> 公证 .app（通常需要 1-5 分钟）"
-  xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$ZIP" $NOTARY_ARGS --wait
 
   echo "==> 装订 .app 票据"
   xcrun stapler staple "$APP"
@@ -112,19 +166,23 @@ fi
 echo "==> 完成: $APP"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
-  STAGE="$DIST/dmg-stage"
   DMG="$DIST/${APP_NAME}-${VERSION}.dmg"
-  rm -rf "$STAGE" "$DMG"
-  mkdir -p "$STAGE"
-  cp -R "$APP" "$STAGE/${APP_NAME}.app"
-  ln -sf /Applications "$STAGE/Applications"
+  rm -f "$DMG"
 
   echo "==> 制作 DMG"
-  if ! hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null 2>&1; then
-    echo "hdiutil create 失败，.app 仍可直接使用: $APP" >&2
-    exit 1
+  if ! build_pretty_dmg "$DMG"; then
+    echo "dmgbuild 不可用或失败，改用 hdiutil 生成无样式 DMG" >&2
+    STAGE="$DIST/dmg-stage"
+    rm -rf "$STAGE"
+    mkdir -p "$STAGE"
+    cp -R "$APP" "$STAGE/${APP_NAME}.app"
+    ln -sf /Applications "$STAGE/Applications"
+    if ! hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null 2>&1; then
+      echo "hdiutil create 失败，.app 仍可直接使用: $APP" >&2
+      exit 1
+    fi
+    rm -rf "$STAGE"
   fi
-  rm -rf "$STAGE"
 
   if [[ -n "$SIGN_IDENTITY" ]]; then
     echo "==> 签名 DMG"
@@ -133,7 +191,7 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
 
   if [[ "$NOTARIZE" -eq 1 ]]; then
     echo "==> 公证 DMG（通常需要 1-5 分钟）"
-    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun notarytool submit "$DMG" $NOTARY_ARGS --wait
 
     echo "==> 装订 DMG 票据"
     xcrun stapler staple "$DMG"
