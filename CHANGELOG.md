@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.4
+
+Notarized builds that open without a Gatekeeper warning, and cached lyrics that show up immediately.
+
+### Fixed
+
+- Sign with Developer ID, enable the Hardened Runtime and notarize both the app and the DMG, so a downloaded copy opens without the "Apple cannot verify" warning
+- Recognize the Simplified Chinese Apple Events denial (`发生权限违例`, -10004), so declining the automation prompt now points at the permission settings instead of showing a generic error
+- Match the error codes exactly (`-1743` / `-10004`) rather than the bare `1743`, which could misread an unrelated failure as a permission problem
+
+### Changed
+
+- Read the Apple Music cache before searching iTunes: the cached catalog payload already carries the song metadata, so a cached track resolves in ~36ms instead of ~2s
+- Keep the iTunes search as a fallback only, since it is four sequential storefront requests taking 1-9s
+- Require a stricter score to match on cached metadata alone, so a same-titled cover falls through to the iTunes lookup instead of being picked
+
+### Added
+
+- Styled DMG installer window with the project artwork, written straight into the image by dmgbuild (no Finder automation permission needed)
+- Fall back to App Store Connect API credentials when the keychain profile cannot be read
+
 ## v0.2.3
 
 Apple Music cache lyrics that actually load, and safer online matching.
