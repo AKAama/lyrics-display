@@ -78,6 +78,13 @@ type itunesSong struct {
 
 var appleHTTP = &http.Client{Timeout: 5 * time.Second}
 
+// appleMatchLocalThreshold is the bar a cache entry must clear on its own
+// metadata, without the iTunes id bonus. It is deliberately stricter than
+// appleLyricsMatchThreshold: the iTunes search adds 80+ points to a confirmed
+// id, so a score that only clears the base threshold without it is a title-only
+// match, which is exactly how a same-titled cover gets picked by mistake.
+const appleMatchLocalThreshold = 380
+
 func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument, error) {
 	if strings.TrimSpace(np.Track) == "" {
 		return lyricDocument{}, fmt.Errorf("no current track")
@@ -91,6 +98,14 @@ func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument,
 		return lyricDocument{}, fmt.Errorf("Apple Music 歌词缓存为空，请在「音乐」里打开一次歌词面板")
 	}
 
+	// Read the cache first: the catalog payload carries its own song metadata,
+	// so a cached track usually matches with no network at all. The iTunes
+	// search below is only a fallback for entries that cannot be matched
+	// locally, and it costs 1-9s across the four storefronts.
+	if best := matchCachedLyrics(entries, np, nil); best != nil && best.score >= appleMatchLocalThreshold {
+		return buildAppleLyricDocument(np, best.lyrics)
+	}
+
 	wantedIDs := map[string]int{}
 	if ids, searchErr := searchAppleSongIDs(ctx, np.Track, np.Artist); searchErr == nil {
 		for i, id := range ids {
@@ -98,11 +113,24 @@ func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument,
 		}
 	}
 
-	type scored struct {
-		lyrics appleCachedLyrics
-		score  int
+	best := matchCachedLyrics(entries, np, wantedIDs)
+	if best == nil || best.score < appleLyricsMatchThreshold {
+		return lyricDocument{}, fmt.Errorf("Apple Music 歌词缓存未命中当前歌曲")
 	}
-	var best *scored
+
+	return buildAppleLyricDocument(np, best.lyrics)
+}
+
+type appleScoredLyrics struct {
+	lyrics appleCachedLyrics
+	score  int
+}
+
+// matchCachedLyrics picks the best scoring cache entry. wantedIDs holds iTunes
+// search results with a rank-based bonus; pass nil to score on cached metadata
+// alone, which also skips entries that have no metadata to score against.
+func matchCachedLyrics(entries []appleCacheEntry, np nowPlaying, wantedIDs map[string]int) *appleScoredLyrics {
+	var best *appleScoredLyrics
 	seen := map[string]bool{}
 
 	for _, entry := range entries {
@@ -129,15 +157,15 @@ func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument,
 			score += 80 + bonus
 		}
 		if best == nil || score > best.score {
-			best = &scored{lyrics: cached, score: score}
+			best = &appleScoredLyrics{lyrics: cached, score: score}
 		}
 	}
 
-	if best == nil || best.score < appleLyricsMatchThreshold {
-		return lyricDocument{}, fmt.Errorf("Apple Music 歌词缓存未命中当前歌曲")
-	}
+	return best
+}
 
-	lines := parseTTML(best.lyrics.TTML)
+func buildAppleLyricDocument(np nowPlaying, lyrics appleCachedLyrics) (lyricDocument, error) {
+	lines := parseTTML(lyrics.TTML)
 	if len(lines) == 0 {
 		return lyricDocument{}, fmt.Errorf("Apple Music TTML 没有时间轴歌词")
 	}
@@ -145,10 +173,10 @@ func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument,
 	return lyricDocument{
 		Track:        np.Track,
 		Artist:       np.Artist,
-		SourceID:     best.lyrics.Meta.ID,
+		SourceID:     lyrics.Meta.ID,
 		Lines:        lines,
 		FetchedAt:    time.Now(),
-		DisplayName:  fallbackLine(best.lyrics.Meta.Name, best.lyrics.Meta.Artist),
+		DisplayName:  fallbackLine(lyrics.Meta.Name, lyrics.Meta.Artist),
 		SourceKind:   lyricSourceApple,
 		HadBuiltin:   true,
 		BuiltinLines: lines,
