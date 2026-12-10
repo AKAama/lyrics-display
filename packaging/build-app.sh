@@ -10,10 +10,29 @@ LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.build
 
 DIST="$ROOT/dist"
 APP="$DIST/${APP_NAME}.app"
+ENTITLEMENTS="$ROOT/packaging/entitlements.plist"
 MAKE_DMG=0
+NOTARIZE=0
 
-if [[ "${1:-}" == "--dmg" ]]; then
-  MAKE_DMG=1
+for arg in "$@"; do
+  case "$arg" in
+    --dmg) MAKE_DMG=1 ;;
+    --notarize) NOTARIZE=1 ;;
+    *) echo "未知参数: $arg" >&2; exit 1 ;;
+  esac
+done
+
+# Developer ID 身份优先；找不到就退回 ad-hoc（仅本机调试，公证会失败）。
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)"
+fi
+NOTARY_PROFILE="${NOTARY_PROFILE:-lyrics-display}"
+
+if [[ "$NOTARIZE" -eq 1 && -z "$SIGN_IDENTITY" ]]; then
+  echo "未找到 Developer ID Application 签名身份，无法公证" >&2
+  exit 1
 fi
 
 rm -rf "$APP"
@@ -62,7 +81,33 @@ else
 fi
 
 echo "==> 签名"
-codesign --force --deep --sign - --timestamp=none "$APP" >/dev/null
+if [[ -n "$SIGN_IDENTITY" ]]; then
+  echo "    身份: $SIGN_IDENTITY"
+  codesign --force --options runtime --timestamp \
+    --entitlements "$ENTITLEMENTS" \
+    --sign "$SIGN_IDENTITY" "$APP"
+else
+  echo "    未找到 Developer ID，退回 ad-hoc 签名（仅本机可用，Gatekeeper 会拦截）"
+  codesign --force --deep --sign - --timestamp=none "$APP" >/dev/null
+fi
+
+codesign --verify --deep --strict --verbose=2 "$APP"
+
+if [[ "$NOTARIZE" -eq 1 ]]; then
+  # 先给 .app 本体公证并贴票：只公证 DMG 的话，从 DMG 拖出的 app 在离线环境下
+  # 仍然过不了 Gatekeeper。
+  ZIP="$DIST/${APP_NAME}-${VERSION}.zip"
+  rm -f "$ZIP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+
+  echo "==> 公证 .app（通常需要 1-5 分钟）"
+  xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+
+  echo "==> 装订 .app 票据"
+  xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
+  rm -f "$ZIP"
+fi
 
 echo "==> 完成: $APP"
 
@@ -75,11 +120,25 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
   ln -sf /Applications "$STAGE/Applications"
 
   echo "==> 制作 DMG"
-  if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null; then
-    echo "==> 完成: $DMG"
-  else
+  if ! hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null 2>&1; then
     echo "hdiutil create 失败，.app 仍可直接使用: $APP" >&2
     exit 1
   fi
   rm -rf "$STAGE"
+
+  if [[ -n "$SIGN_IDENTITY" ]]; then
+    echo "==> 签名 DMG"
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+  fi
+
+  if [[ "$NOTARIZE" -eq 1 ]]; then
+    echo "==> 公证 DMG（通常需要 1-5 分钟）"
+    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+
+    echo "==> 装订 DMG 票据"
+    xcrun stapler staple "$DMG"
+    xcrun stapler validate "$DMG"
+  fi
+
+  echo "==> 完成: $DMG"
 fi
