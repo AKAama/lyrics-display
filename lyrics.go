@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,7 +17,22 @@ import (
 
 var lrcPattern = regexp.MustCompile(`\[(\d{2,}):(\d{2})(?:\.(\d{1,3}))?\]([^\n\r]*)`)
 
+// neteaseAttemptTimeout caps the NetEase leg; it runs alongside LRCLIB, so a
+// slow or unreachable host must not hold up the whole lookup.
+const neteaseAttemptTimeout = 2500 * time.Millisecond
+
+// neteaseBackoff is how long NetEase stays skipped after a transport failure.
+const neteaseBackoff = 10 * time.Minute
+
+// errNetEaseSkipped marks a deliberately skipped NetEase attempt, so a cached
+// backoff is never mistaken for a real search failure.
+var errNetEaseSkipped = errors.New("netease temporarily skipped after connection failure")
+
 func (c *neteaseClient) fetchLyrics(ctx context.Context, track, artist string) (lyricDocument, error) {
+	if c.skip() {
+		return lyricDocument{}, errNetEaseSkipped
+	}
+
 	candidates, err := c.searchCandidates(ctx, track, artist)
 	if err != nil {
 		return lyricDocument{}, err
@@ -105,6 +121,7 @@ func (c *neteaseClient) searchCandidates(ctx context.Context, track, artist stri
 
 	resp, err := c.http.Do(req)
 	if err != nil {
+		c.markUnreachable()
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -159,7 +176,7 @@ func addNetEaseHeaders(req *http.Request) {
 	req.Header.Set("Cookie", "os=pc; appver=8.10.35")
 }
 
-func fetchOnlineLyrics(ctx context.Context, netease *neteaseClient, lrclib *lrclibClient, track, artist string) (lyricDocument, error) {
+func fetchOnlineLyrics(ctx context.Context, netease *neteaseClient, lrclib *lrclibClient, track, artist string, duration time.Duration) (lyricDocument, error) {
 	type result struct {
 		doc lyricDocument
 		err error
@@ -169,14 +186,14 @@ func fetchOnlineLyrics(ctx context.Context, netease *neteaseClient, lrclib *lrcl
 	lrclibCh := make(chan result, 1)
 
 	go func() {
-		nctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		nctx, cancel := context.WithTimeout(ctx, neteaseAttemptTimeout)
 		defer cancel()
 		doc, err := netease.fetchLyrics(nctx, track, artist)
 		neteaseCh <- result{doc, err}
 	}()
 
 	go func() {
-		doc, err := lrclib.fetch(ctx, track, artist)
+		doc, err := lrclib.fetch(ctx, track, artist, duration)
 		lrclibCh <- result{doc, err}
 	}()
 

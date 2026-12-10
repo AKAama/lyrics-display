@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -23,6 +22,43 @@ type appleLyricsPayload struct {
 	LyricsID string `json:"lyricsId"`
 	TTML     string `json:"ttml"`
 	Status   int    `json:"status"`
+}
+
+// Music.app caches the AMP catalog response, not a bare lyrics payload. The
+// syllable-lyrics relationship carries the full TTML document and the song
+// attributes already contain the metadata we need to match against now playing.
+type appleCatalogResponse struct {
+	Data []appleCatalogSong `json:"data"`
+}
+
+type appleCatalogSong struct {
+	ID            string              `json:"id"`
+	Attributes    appleSongAttributes `json:"attributes"`
+	Relationships struct {
+		SyllableLyrics struct {
+			Data []struct {
+				Attributes struct {
+					TTMLLocalizations string `json:"ttmlLocalizations"`
+				} `json:"attributes"`
+			} `json:"data"`
+		} `json:"syllable-lyrics"`
+	} `json:"relationships"`
+}
+
+type appleSongAttributes struct {
+	Name                string `json:"name"`
+	ArtistName          string `json:"artistName"`
+	AlbumName           string `json:"albumName"`
+	DurationInMillis    int64  `json:"durationInMillis"`
+	HasLyrics           bool   `json:"hasLyrics"`
+	HasTimeSyncedLyrics bool   `json:"hasTimeSyncedLyrics"`
+}
+
+type appleCachedLyrics struct {
+	SongID  string
+	Meta    itunesSong
+	HasMeta bool
+	TTML    string
 }
 
 type appleCacheEntry struct {
@@ -40,10 +76,7 @@ type itunesSong struct {
 	Duration time.Duration
 }
 
-var (
-	itunesLookupCache sync.Map
-	appleHTTP         = &http.Client{Timeout: 5 * time.Second}
-)
+var appleHTTP = &http.Client{Timeout: 5 * time.Second}
 
 func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument, error) {
 	if strings.TrimSpace(np.Track) == "" {
@@ -66,30 +99,37 @@ func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument,
 	}
 
 	type scored struct {
-		entry appleCacheEntry
-		meta  itunesSong
-		score int
+		lyrics appleCachedLyrics
+		score  int
 	}
 	var best *scored
+	seen := map[string]bool{}
 
 	for _, entry := range entries {
-		songID := appleSongIDFromURL(entry.RequestKey)
-		if songID == "" {
+		cached, decodeErr := readAppleCachedLyrics(entry)
+		if decodeErr != nil {
 			continue
 		}
-		meta, lookupErr := lookupAppleSong(ctx, songID)
-		if lookupErr != nil {
-			if _, ok := wantedIDs[songID]; !ok {
+		if cached.SongID == "" || seen[cached.SongID] {
+			continue
+		}
+		seen[cached.SongID] = true
+
+		meta := cached.Meta
+		if !cached.HasMeta {
+			// Without catalog attributes we can only trust an iTunes id match.
+			if _, ok := wantedIDs[cached.SongID]; !ok {
 				continue
 			}
-			meta = itunesSong{ID: parseInt64(songID), Name: np.Track, Artist: np.Artist}
+			meta = itunesSong{ID: parseInt64(cached.SongID), Name: np.Track, Artist: np.Artist}
 		}
+
 		score := appleMatchScore(np, meta)
-		if bonus, ok := wantedIDs[songID]; ok {
+		if bonus, ok := wantedIDs[cached.SongID]; ok {
 			score += 80 + bonus
 		}
 		if best == nil || score > best.score {
-			best = &scored{entry: entry, meta: meta, score: score}
+			best = &scored{lyrics: cached, score: score}
 		}
 	}
 
@@ -97,11 +137,7 @@ func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument,
 		return lyricDocument{}, fmt.Errorf("Apple Music 歌词缓存未命中当前歌曲")
 	}
 
-	ttml, err := readAppleTTML(best.entry)
-	if err != nil {
-		return lyricDocument{}, err
-	}
-	lines := parseTTML(ttml)
+	lines := parseTTML(best.lyrics.TTML)
 	if len(lines) == 0 {
 		return lyricDocument{}, fmt.Errorf("Apple Music TTML 没有时间轴歌词")
 	}
@@ -109,10 +145,10 @@ func fetchAppleCatalogLyrics(ctx context.Context, np nowPlaying) (lyricDocument,
 	return lyricDocument{
 		Track:        np.Track,
 		Artist:       np.Artist,
-		SourceID:     best.meta.ID,
+		SourceID:     best.lyrics.Meta.ID,
 		Lines:        lines,
 		FetchedAt:    time.Now(),
-		DisplayName:  fallbackLine(best.meta.Name, best.meta.Artist),
+		DisplayName:  fallbackLine(best.lyrics.Meta.Name, best.lyrics.Meta.Artist),
 		SourceKind:   lyricSourceApple,
 		HadBuiltin:   true,
 		BuiltinLines: lines,
@@ -150,7 +186,7 @@ func listAppleTTMLCache() ([]appleCacheEntry, error) {
 	query := `SELECT r.request_key AS request_key, d.isDataOnFS AS isDataOnFS, CAST(d.receiver_data AS TEXT) AS data, r.time_stamp AS time_stamp
 FROM cfurl_cache_response r
 JOIN cfurl_cache_receiver_data d USING(entry_ID)
-WHERE r.request_key LIKE '%ttmlLyrics%'
+WHERE r.request_key LIKE '%syllable-lyrics%'
 ORDER BY r.time_stamp DESC
 LIMIT 40;`
 
@@ -174,32 +210,70 @@ LIMIT 40;`
 	return rows, nil
 }
 
-func readAppleTTML(entry appleCacheEntry) (string, error) {
+func readAppleCachedLyrics(entry appleCacheEntry) (appleCachedLyrics, error) {
 	var body []byte
 	if entry.IsDataOnFS == 1 {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", err
+			return appleCachedLyrics{}, err
 		}
 		uuid := strings.TrimSpace(entry.Data)
 		path := filepath.Join(home, "Library", "Caches", "com.apple.Music", "fsCachedData", uuid)
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return "", err
+			return appleCachedLyrics{}, err
 		}
 		body = data
 	} else {
 		body = []byte(entry.Data)
 	}
 
-	var payload appleLyricsPayload
+	songID := appleSongIDFromURL(entry.RequestKey)
+
+	// Legacy ttmlLyrics payload: a flat object with the document under "ttml".
+	var legacy appleLyricsPayload
+	if err := json.Unmarshal(body, &legacy); err == nil && strings.TrimSpace(legacy.TTML) != "" {
+		if songID == "" {
+			songID = strings.TrimSpace(legacy.LyricsID)
+		}
+		return appleCachedLyrics{SongID: songID, TTML: legacy.TTML}, nil
+	}
+
+	var payload appleCatalogResponse
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", err
+		return appleCachedLyrics{}, err
 	}
-	if strings.TrimSpace(payload.TTML) == "" {
-		return "", fmt.Errorf("cached lyrics payload has no ttml")
+
+	for _, song := range payload.Data {
+		ttml := ""
+		for _, item := range song.Relationships.SyllableLyrics.Data {
+			if strings.TrimSpace(item.Attributes.TTMLLocalizations) != "" {
+				ttml = item.Attributes.TTMLLocalizations
+				break
+			}
+		}
+		if ttml == "" {
+			continue
+		}
+
+		if songID == "" {
+			songID = strings.TrimSpace(song.ID)
+		}
+		cached := appleCachedLyrics{SongID: songID, TTML: ttml}
+		if song.Attributes.Name != "" {
+			cached.HasMeta = true
+			cached.Meta = itunesSong{
+				ID:       parseInt64(song.ID),
+				Name:     song.Attributes.Name,
+				Artist:   song.Attributes.ArtistName,
+				Album:    song.Attributes.AlbumName,
+				Duration: time.Duration(song.Attributes.DurationInMillis) * time.Millisecond,
+			}
+		}
+		return cached, nil
 	}
-	return payload.TTML, nil
+
+	return appleCachedLyrics{}, fmt.Errorf("cached response has no syllable-lyrics ttml")
 }
 
 func searchAppleSongIDs(ctx context.Context, track, artist string) ([]string, error) {
@@ -254,79 +328,6 @@ func searchAppleSongIDs(ctx context.Context, track, artist string) ([]string, er
 		return nil, fmt.Errorf("itunes search returned no songs")
 	}
 	return ids, nil
-}
-
-func lookupAppleSong(ctx context.Context, songID string) (itunesSong, error) {
-	if cached, ok := itunesLookupCache.Load(songID); ok {
-		if cached == nil {
-			return itunesSong{}, fmt.Errorf("itunes lookup miss %s", songID)
-		}
-		return cached.(itunesSong), nil
-	}
-
-	var found itunesSong
-	var ok bool
-	for _, country := range []string{"cn", "hk", "tw", "us", ""} {
-		endpoint := "https://itunes.apple.com/lookup?id=" + url.QueryEscape(songID) + "&entity=song"
-		if country != "" {
-			endpoint += "&country=" + country
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			continue
-		}
-		req.Header.Set("User-Agent", "lyrics-display/0.2")
-		resp, err := appleHTTP.Do(req)
-		if err != nil {
-			continue
-		}
-		song, err := decodeItunesLookup(resp, songID)
-		resp.Body.Close()
-		if err != nil {
-			continue
-		}
-		found = song
-		ok = true
-		break
-	}
-	if !ok {
-		itunesLookupCache.Store(songID, nil)
-		return itunesSong{}, fmt.Errorf("itunes lookup miss %s", songID)
-	}
-	itunesLookupCache.Store(songID, found)
-	return found, nil
-}
-
-func decodeItunesLookup(resp *http.Response, songID string) (itunesSong, error) {
-	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 256))
-		return itunesSong{}, fmt.Errorf("itunes lookup status %s", resp.Status)
-	}
-	var payload struct {
-		Results []struct {
-			TrackID         int64  `json:"trackId"`
-			TrackName       string `json:"trackName"`
-			ArtistName      string `json:"artistName"`
-			CollectionName  string `json:"collectionName"`
-			TrackTimeMillis int64  `json:"trackTimeMillis"`
-		} `json:"results"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return itunesSong{}, err
-	}
-	want, _ := strconv.ParseInt(songID, 10, 64)
-	for _, item := range payload.Results {
-		if item.TrackID == want || want == 0 {
-			return itunesSong{
-				ID:       item.TrackID,
-				Name:     item.TrackName,
-				Artist:   item.ArtistName,
-				Album:    item.CollectionName,
-				Duration: time.Duration(item.TrackTimeMillis) * time.Millisecond,
-			}, nil
-		}
-	}
-	return itunesSong{}, fmt.Errorf("no lookup result")
 }
 
 func appleMatchScore(np nowPlaying, meta itunesSong) int {

@@ -35,8 +35,13 @@ type lrclibSearchItem struct {
 	PlainLyrics  string  `json:"plainLyrics"`
 }
 
-func (c *lrclibClient) fetch(ctx context.Context, track, artist string) (lyricDocument, error) {
-	candidates, err := c.searchCandidates(ctx, track, artist)
+// Fuzzy search returns many same-titled covers, so a title match alone is not
+// enough to trust a candidate. Only accept a loose match when the duration
+// agrees with what is actually playing.
+const lrclibDurationTolerance = 3 * time.Second
+
+func (c *lrclibClient) fetch(ctx context.Context, track, artist string, duration time.Duration) (lyricDocument, error) {
+	candidates, err := c.searchCandidates(ctx, track, artist, duration)
 	if err != nil {
 		return lyricDocument{}, err
 	}
@@ -51,14 +56,108 @@ func (c *lrclibClient) fetch(ctx context.Context, track, artist string) (lyricDo
 	return lyricDocument{Candidates: candidates}, fmt.Errorf("no timed lyrics found on LRCLIB for %s - %s", track, artist)
 }
 
-func (c *lrclibClient) searchCandidates(ctx context.Context, track, artist string) ([]lyricCandidate, error) {
+func (c *lrclibClient) searchCandidates(ctx context.Context, track, artist string, duration time.Duration) ([]lyricCandidate, error) {
+	expectedTrack := normalizeSongName(track)
+	expectedArtist := normalizeArtistName(artist)
+
+	// The exact artist_name filter is the reliable path; when it misses we fall
+	// back to free-text search and lean on the artist and duration checks.
+	items, exactErr := c.searchItems(ctx, track, artist)
+	exact := true
+	if len(items) == 0 {
+		exact = false
+		items, _ = c.searchItemsByQuery(ctx, strings.TrimSpace(track+" "+artist))
+	}
+	if len(items) == 0 {
+		items, _ = c.searchItemsByQuery(ctx, strings.TrimSpace(track))
+	}
+	if len(items) == 0 {
+		if exactErr != nil {
+			return nil, exactErr
+		}
+		return nil, fmt.Errorf("no songs found on LRCLIB for %s - %s", track, artist)
+	}
+
+	var matches []lyricCandidate
+	var loose []lyricCandidate
+	for _, item := range items {
+		if item.Instrumental || strings.TrimSpace(item.SyncedLyrics) == "" {
+			continue
+		}
+		name := firstNonEmpty(item.TrackName, item.Name)
+		score := similarityScore(expectedTrack, normalizeSongName(name))
+		artistScore := similarityScore(expectedArtist, normalizeArtistName(item.ArtistName))
+		candidate := lyricCandidate{
+			ID:       item.ID,
+			Name:     name,
+			Artist:   item.ArtistName,
+			Score:    score*3 + artistScore*2,
+			Kind:     lyricSourceLRCLIB,
+			Synced:   item.SyncedLyrics,
+			Duration: time.Duration(item.Duration * float64(time.Second)),
+		}
+
+		if exact || artistScore > 0 || durationAgrees(duration, candidate.Duration) {
+			matches = append(matches, candidate)
+			continue
+		}
+		loose = append(loose, candidate)
+	}
+
+	// A loose candidate is only safe when the duration pins it down; otherwise
+	// returning a same-titled cover by another artist is worse than returning
+	// nothing.
+	if len(matches) == 0 && duration > 0 {
+		for _, candidate := range loose {
+			if durationAgrees(duration, candidate.Duration) {
+				matches = append(matches, candidate)
+			}
+		}
+	}
+
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("no synced lyrics found on LRCLIB for %s - %s", track, artist)
+	}
+
+	sort.SliceStable(matches, func(i, j int) bool {
+		return matches[i].Score > matches[j].Score
+	})
+	if len(matches) > 8 {
+		matches = matches[:8]
+	}
+	return matches, nil
+}
+
+func durationAgrees(expected, actual time.Duration) bool {
+	if expected <= 0 || actual <= 0 {
+		return false
+	}
+	diff := expected - actual
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= lrclibDurationTolerance
+}
+
+func (c *lrclibClient) searchItems(ctx context.Context, track, artist string) ([]lrclibSearchItem, error) {
 	query := url.Values{}
 	query.Set("track_name", strings.TrimSpace(track))
 	if strings.TrimSpace(artist) != "" {
 		query.Set("artist_name", strings.TrimSpace(artist))
 	}
-	endpoint := "https://lrclib.net/api/search?" + query.Encode()
+	return c.getSearchItems(ctx, "https://lrclib.net/api/search?"+query.Encode())
+}
 
+func (c *lrclibClient) searchItemsByQuery(ctx context.Context, q string) ([]lrclibSearchItem, error) {
+	if q == "" {
+		return nil, fmt.Errorf("empty query")
+	}
+	query := url.Values{}
+	query.Set("q", q)
+	return c.getSearchItems(ctx, "https://lrclib.net/api/search?"+query.Encode())
+}
+
+func (c *lrclibClient) getSearchItems(ctx context.Context, endpoint string) ([]lrclibSearchItem, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -82,41 +181,9 @@ func (c *lrclibClient) searchCandidates(ctx context.Context, track, artist strin
 		return nil, err
 	}
 	if len(items) == 0 {
-		return nil, fmt.Errorf("no songs found on LRCLIB for %s - %s", track, artist)
+		return nil, fmt.Errorf("no songs found on LRCLIB")
 	}
-
-	expectedTrack := normalizeSongName(track)
-	expectedArtist := normalizeArtistName(artist)
-
-	var matches []lyricCandidate
-	for _, item := range items {
-		if item.Instrumental || strings.TrimSpace(item.SyncedLyrics) == "" {
-			continue
-		}
-		name := firstNonEmpty(item.TrackName, item.Name)
-		score := similarityScore(expectedTrack, normalizeSongName(name))
-		artistScore := similarityScore(expectedArtist, normalizeArtistName(item.ArtistName))
-		matches = append(matches, lyricCandidate{
-			ID:     item.ID,
-			Name:   name,
-			Artist: item.ArtistName,
-			Score:  score*3 + artistScore*2,
-			Kind:   lyricSourceLRCLIB,
-			Synced: item.SyncedLyrics,
-		})
-	}
-
-	if len(matches) == 0 {
-		return nil, fmt.Errorf("no synced lyrics found on LRCLIB for %s - %s", track, artist)
-	}
-
-	sort.Slice(matches, func(i, j int) bool {
-		return matches[i].Score > matches[j].Score
-	})
-	if len(matches) > 8 {
-		matches = matches[:8]
-	}
-	return matches, nil
+	return items, nil
 }
 
 func (c *lrclibClient) syncedByID(ctx context.Context, id int64) (string, error) {

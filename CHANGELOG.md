@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.2.3
+
+Apple Music cache lyrics that actually load, and safer online matching.
+
+### Fixed
+
+- Read the Apple Music lyric cache from the `syllable-lyrics` request Music.app actually stores; the previous `ttmlLyrics` filter matched nothing
+- Extract the song id from `filter[equivalents]=`; the old pattern only recognised `?id=` and returned an empty id
+- Parse the cached AMP catalog payload, where the TTML document lives under `relationships.syllable-lyrics`
+- Match LRCLIB free-text results only when the artist agrees or the duration is within 3 seconds, so a same-titled cover is never shown instead of no lyrics
+
+### Added
+
+- Fall back to LRCLIB free-text search when the exact artist filter returns nothing
+- Skip NetEase for 10 minutes after a connection failure instead of waiting the full attempt budget on every track
+- Use the song attributes already stored in the cache, removing an iTunes lookup per cached entry
+
+### Changed
+
+- Removed the unused iTunes song lookup helpers
+
 ## v0.2.2
 
 Song-stable lyric sizing, first-run setup, and release reminders.

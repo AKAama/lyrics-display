@@ -13,7 +13,9 @@ var (
 	ttmlPPattern     = regexp.MustCompile(`(?s)<p\s+([^>]*)>(.*?)</p>`)
 	ttmlBeginPattern = regexp.MustCompile(`\bbegin="([^"]+)"`)
 	ttmlTagPattern   = regexp.MustCompile(`<[^>]+>`)
-	ttmlSongID       = regexp.MustCompile(`(?:[?&]id=|/songs/)(\d+)`)
+	// Music.app has shipped two request shapes: the legacy ttmlLyrics endpoint
+	// with ?id=, and the AMP catalog call carrying filter[equivalents]=<id>.
+	ttmlSongID = regexp.MustCompile(`(?:[?&]id=|/songs/|filter(?:%5B|\[)equivalents(?:%5D|\])=)(\d+)`)
 )
 
 func parseTTML(raw string) []lyricLine {

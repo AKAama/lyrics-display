@@ -57,12 +57,13 @@ type lyricDocument struct {
 }
 
 type lyricCandidate struct {
-	ID     int64
-	Name   string
-	Artist string
-	Score  int
-	Kind   lyricSourceKind
-	Synced string
+	ID       int64
+	Name     string
+	Artist   string
+	Score    int
+	Kind     lyricSourceKind
+	Synced   string
+	Duration time.Duration
 }
 
 type lyricCache struct {
@@ -95,12 +96,30 @@ func (c *lyricCache) delete(key string) {
 
 type neteaseClient struct {
 	http *http.Client
+
+	// NetEase is unreachable on some networks (a TUN proxy can reset the
+	// connection right after the TLS handshake). Once a transport-level failure
+	// is seen we stop spending the attempt budget on it for a while.
+	mu            sync.Mutex
+	unreachableTo time.Time
 }
 
 func newNetEaseClient() *neteaseClient {
 	return &neteaseClient{
 		http: &http.Client{Timeout: requestTimeout},
 	}
+}
+
+func (c *neteaseClient) skip() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Now().Before(c.unreachableTo)
+}
+
+func (c *neteaseClient) markUnreachable() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unreachableTo = time.Now().Add(neteaseBackoff)
 }
 
 type searchResponse struct {

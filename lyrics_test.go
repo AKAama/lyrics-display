@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -220,5 +222,55 @@ func TestTrimForMenuBar(t *testing.T) {
 	}
 	if len([]rune(got)) != menuBarMaxRunes {
 		t.Fatalf("len = %d", len([]rune(got)))
+	}
+}
+
+func TestNetEaseSkipsAfterTransportFailure(t *testing.T) {
+	c := newNetEaseClient()
+	if c.skip() {
+		t.Fatal("a fresh client must not be skipping")
+	}
+
+	c.markUnreachable()
+	if !c.skip() {
+		t.Fatal("expected backoff after a transport failure")
+	}
+
+	// A skipped attempt must fail fast and stay distinguishable from a real miss.
+	start := time.Now()
+	_, err := c.fetchLyrics(context.Background(), "恋人", "李荣浩")
+	if !errors.Is(err, errNetEaseSkipped) {
+		t.Fatalf("err=%v want errNetEaseSkipped", err)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("skipped attempt took %s, expected an immediate return", elapsed)
+	}
+}
+
+func TestNetEaseBackoffExpires(t *testing.T) {
+	c := newNetEaseClient()
+	c.mu.Lock()
+	c.unreachableTo = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+
+	if c.skip() {
+		t.Fatal("an expired backoff must not keep skipping")
+	}
+}
+
+func TestMergeOnlineReportsSkippedNetEase(t *testing.T) {
+	lrclib := lyricDocument{
+		Lines:       []lyricLine{{At: time.Second, Text: "LRCLIB"}},
+		SourceKind:  lyricSourceLRCLIB,
+		Candidates:  []lyricCandidate{{ID: 2, Name: "B", Kind: lyricSourceLRCLIB}},
+		SourceIndex: 0,
+	}
+
+	doc, err := mergeOnlineDocs(lyricDocument{}, errNetEaseSkipped, lrclib, nil)
+	if err != nil {
+		t.Fatalf("lrclib should still win: %v", err)
+	}
+	if doc.SourceKind != lyricSourceLRCLIB {
+		t.Fatalf("kind=%q", doc.SourceKind)
 	}
 }

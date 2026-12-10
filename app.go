@@ -221,7 +221,7 @@ func (a *app) loadLyrics(ctx context.Context, nowPlaying nowPlaying) lyricDocume
 	var online lyricDocument
 	var fetchErr error
 	if len(parseLRC(builtin)) == 0 {
-		online, fetchErr = fetchOnlineLyrics(ctx, a.client, a.lrclib, nowPlaying.Track, nowPlaying.Artist)
+		online, fetchErr = fetchOnlineLyrics(ctx, a.client, a.lrclib, nowPlaying.Track, nowPlaying.Artist, nowPlaying.Duration)
 		if fetchErr != nil {
 			a.logger.Printf("fetch lyrics for %s: %v", key, fetchErr)
 		}
@@ -533,7 +533,7 @@ func (a *app) switchToNextSource(ctx context.Context) {
 	case currentLyrics.SourceKind == lyricSourceMusic, currentLyrics.SourceKind == lyricSourceApple:
 		branch = "builtin-to-online"
 		a.logger.Printf("switch source branch=%s: searching online lyrics", branch)
-		nextDoc, err = fetchOnlineLyrics(ctx, a.client, a.lrclib, currentTrack.Track, currentTrack.Artist)
+		nextDoc, err = fetchOnlineLyrics(ctx, a.client, a.lrclib, currentTrack.Track, currentTrack.Artist, currentTrack.Duration)
 		if err == nil {
 			nextDoc = preserveBuiltin(nextDoc, currentLyrics)
 		}
